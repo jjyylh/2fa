@@ -3,10 +3,10 @@
  * 实现按需加载大型功能模块，优化首次加载性能
  *
  * 可延迟加载的模块：
- * - import.js (34KB/896行) - 导入功能
- * - export.js (16KB/375行) - 导出功能
- * - backup.js (355行) - 备份管理
- * - qrcode.js (29KB/786行) - 二维码生成
+ * - import 模块（src/ui/scripts/import/index.js 入口）- 导入功能
+ * - export.js - 导出功能
+ * - backup.js - 备份管理
+ * - qrcode.js - 二维码生成
  * - tools.js + 工具模块 - 工具集
  */
 
@@ -18,8 +18,35 @@ export function getModuleLoaderCode() {
 	return `
     // ========== 模块懒加载系统 ==========
 
+    function showModuleBuildUpdate() {
+      if (document.getElementById('moduleBuildUpdate')) return;
+      const banner = document.createElement('div');
+      banner.id = 'moduleBuildUpdate';
+      banner.className = 'offline-banner show';
+      banner.setAttribute('role', 'status');
+      const text = document.createElement('span');
+      text.textContent = t('moduleBuildChanged');
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'btn btn-secondary';
+      button.textContent = t('restoreRefresh');
+      button.onclick = async () => {
+        if (typeof requestThemeRuntimeReload === 'function') return requestThemeRuntimeReload('update');
+        if (typeof window.__2FA_REFRESH_BLOCKED__ === 'function' && window.__2FA_REFRESH_BLOCKED__()) {
+          showCenterToast('⚠️', t('moduleRefreshBlocked'));
+          return;
+        }
+        window.location.reload();
+      };
+      banner.append(text, button);
+      document.body.prepend(banner);
+      window.dispatchEvent(new CustomEvent('module-build-mismatch'));
+    }
+
     // 模块加载状态
+    let loadingModuleName = null;
     const moduleLoadState = {
+      appearance: { loaded: false, loading: false, code: null },
       import: { loaded: false, loading: false, code: null },
       export: { loaded: false, loading: false, code: null },
       backup: { loaded: false, loading: false, code: null },
@@ -28,50 +55,74 @@ export function getModuleLoaderCode() {
       googleMigration: { loaded: false, loading: false, code: null }
     };
 
+    // One deadline covers both response headers and the entire body. The
+    // losing read is side-effect free even when an underlying fetch ignores
+    // abort, so it can never inject code or reset a later retry's state.
+    async function readHostModuleCode(moduleName, buildId, isCurrent) {
+      const controller = new AbortController();
+      let expired = false;
+      let timer;
+      const assertCurrent = () => {
+        if (expired) throw new Error(t('moduleLoadTimeout', {module:getModuleDisplayName(moduleName)}));
+        if (!isCurrent()) throw new Error('Host module request expired');
+      };
+      const deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          expired = true;
+          reject(new Error(t('moduleLoadTimeout', {module:getModuleDisplayName(moduleName)})));
+          controller.abort();
+        }, 15000);
+      });
+      try {
+        const reading = (async () => {
+          assertCurrent();
+          const response = await authenticatedFetch(\`/modules/\${moduleName}.js?build=\${encodeURIComponent(buildId)}\`, {signal:controller.signal});
+          assertCurrent();
+          if (response.status === 409 || (response.ok && buildId && response.headers.get('X-2FA-Build') !== buildId)) {
+            showModuleBuildUpdate();
+            throw new Error(t('moduleBuildChanged'));
+          }
+          if (!response.ok) throw new Error(t('moduleHttpError', {status:response.status}));
+          const code = await response.text();
+          assertCurrent();
+          return code;
+        })();
+        return await Promise.race([reading, deadline]);
+      } finally {
+        expired = true;
+        clearTimeout(timer);
+        controller.abort();
+      }
+    }
+
     /**
      * 加载模块
      * @param {string} moduleName - 模块名称
      * @returns {Promise<void>}
      */
-    async function loadModule(moduleName) {
-      // 如果已加载，直接返回
-      if (moduleLoadState[moduleName].loaded) {
-        console.log(\`✅ 模块 \${moduleName} 已加载\`);
-        return;
-      }
-
-      // 如果正在加载，等待加载完成
-      if (moduleLoadState[moduleName].loading) {
-        console.log(\`⏳ 模块 \${moduleName} 正在加载中...\`);
-        // 轮询等待加载完成（最多5秒）
-        const startTime = Date.now();
-        while (moduleLoadState[moduleName].loading && Date.now() - startTime < 5000) {
-          await new Promise(resolve => setTimeout(resolve, 100));
-        }
-
-        if (moduleLoadState[moduleName].loaded) {
-          return;
-        } else {
-          throw new Error(\`模块 \${moduleName} 加载超时\`);
-        }
-      }
-
+    function loadModule(moduleName) {
+      const state = moduleLoadState[moduleName];
+      if (!state) return Promise.reject(new Error('Unknown host module'));
+      if (state.loaded) return Promise.resolve();
+      if (state.promise) return state.promise;
+      const session = typeof accountStore !== 'undefined' ? accountStore.getSessionGeneration() : null;
+      const mountGuard = typeof window.__2FA_APP_MODULE_GUARD__ === 'function' ? window.__2FA_APP_MODULE_GUARD__() : () => true;
+      const isCurrent = () => mountGuard() && (session === null || accountStore.isSessionCurrent(session));
+      const task = (async () => {
       // 开始加载
       moduleLoadState[moduleName].loading = true;
       console.log(\`📦 开始加载模块: \${moduleName}\`);
 
       try {
         // 显示加载提示
-        showLoadingToast(\`正在加载 \${getModuleDisplayName(moduleName)}...\`);
+        loadingModuleName = moduleName;
+        showLoadingToast(t('moduleLoading', { module: getModuleDisplayName(moduleName) }));
 
+        if (!isCurrent()) throw new Error('Host module request expired');
         // 从服务器获取模块代码
-        const response = await authenticatedFetch(\`/modules/\${moduleName}.js\`);
-
-        if (!response.ok) {
-          throw new Error(\`加载模块失败: \${response.statusText}\`);
-        }
-
-        const code = await response.text();
+        const buildId = window.__2FA_BUILD_ID__ || '';
+        const code = await readHostModuleCode(moduleName, buildId, isCurrent);
+        if (!isCurrent()) throw new Error('Host module request expired');
 
         // 执行模块代码（注入到全局作用域）
         const script = document.createElement('script');
@@ -89,11 +140,14 @@ export function getModuleLoaderCode() {
         console.error(\`❌ 加载模块 \${moduleName} 失败:\`, error);
         moduleLoadState[moduleName].loading = false;
         hideLoadingToast();
-        showCenterToast(\`加载功能失败: \${error.message}\`, 'error');
+        showCenterToast('❌', t('moduleLoadFailed', { error: error.message }));
         throw error;
       } finally {
         moduleLoadState[moduleName].loading = false;
       }
+      })();
+      state.promise = task.finally(() => { state.promise = null; });
+      return state.promise;
     }
 
     /**
@@ -103,14 +157,15 @@ export function getModuleLoaderCode() {
      */
     function getModuleDisplayName(moduleName) {
       const displayNames = {
-        import: '导入功能',
-        export: '导出功能',
-        backup: '备份管理',
-        qrcode: '二维码功能',
-        tools: '工具集',
-        googleMigration: 'Google迁移'
+        appearance: 'appearanceTitle',
+        import: 'moduleImport',
+        export: 'moduleExport',
+        backup: 'moduleBackup',
+        qrcode: 'moduleQRCode',
+        tools: 'moduleTools',
+        googleMigration: 'moduleGoogleMigration'
       };
-      return displayNames[moduleName] || moduleName;
+      return displayNames[moduleName] ? t(displayNames[moduleName]) : moduleName;
     }
 
     /**
@@ -122,32 +177,11 @@ export function getModuleLoaderCode() {
       if (!toast) {
         toast = document.createElement('div');
         toast.id = 'loadingToast';
-        toast.style.cssText = \`
-          position: fixed;
-          top: 20px;
-          left: 50%;
-          transform: translateX(-50%);
-          background: #2196F3;
-          color: white;
-          padding: 12px 24px;
-          border-radius: 8px;
-          font-size: 14px;
-          z-index: 10001;
-          display: flex;
-          align-items: center;
-          gap: 10px;
-          box-shadow: 0 4px 12px rgba(0,0,0,0.15);
-        \`;
-
+        toast.className = 'dialog-toast';
+        toast.setAttribute('role', 'status');
         const spinner = document.createElement('div');
-        spinner.style.cssText = \`
-          width: 16px;
-          height: 16px;
-          border: 2px solid rgba(255,255,255,0.3);
-          border-top-color: white;
-          border-radius: 50%;
-          animation: spin 0.8s linear infinite;
-        \`;
+        spinner.className = 'dialog-spinner';
+        spinner.setAttribute('aria-hidden', 'true');
         toast.appendChild(spinner);
 
         const text = document.createElement('span');
@@ -164,7 +198,12 @@ export function getModuleLoaderCode() {
     /**
      * 隐藏加载Toast
      */
+    function refreshModuleLoaderLanguage() {
+      if (loadingModuleName) showLoadingToast(t('moduleLoading', { module: getModuleDisplayName(loadingModuleName) }));
+    }
+
     function hideLoadingToast() {
+      loadingModuleName = null;
       const toast = document.getElementById('loadingToast');
       if (toast) {
         toast.style.display = 'none';
@@ -195,11 +234,11 @@ export function getModuleLoaderCode() {
               return result;
             }
           } else {
-            throw new Error(\`函数 \${functionName} 在模块 \${moduleName} 中未找到\`);
+            throw new Error(t('moduleFunctionMissing', { module: getModuleDisplayName(moduleName) }));
           }
         } catch (error) {
           console.error(\`调用 \${functionName} 失败:\`, error);
-          showCenterToast(\`功能加载失败: \${error.message}\`, 'error');
+          showCenterToast('❌', t('moduleLoadFailed', { error: error.message }));
         }
       };
 
@@ -221,7 +260,9 @@ export function getModuleLoaderCode() {
     window.hideExportFormatModal = createLazyWrapper('export', 'hideExportFormatModal');
 
     // 备份管理懒加载
+    window.createBackupNow = createLazyWrapper('backup', 'createBackupNow');
     window.loadBackupList = createLazyWrapper('backup', 'loadBackupList');
+    window.loadMoreBackupList = createLazyWrapper('backup', 'loadMoreBackupList');
     window.showRestoreModal = createLazyWrapper('backup', 'showRestoreModal');
     window.hideRestoreModal = createLazyWrapper('backup', 'hideRestoreModal');
     window.selectBackupFromDropdown = createLazyWrapper('backup', 'selectBackupFromDropdown');
@@ -239,6 +280,14 @@ export function getModuleLoaderCode() {
     window.showTimestampTool = createLazyWrapper('tools', 'showTimestampTool');
     window.showKeyCheckTool = createLazyWrapper('tools', 'showKeyCheckTool');
     window.showKeyGeneratorTool = createLazyWrapper('tools', 'showKeyGeneratorTool');
+    window.showWebdavTool = createLazyWrapper('tools', 'showWebdavTool');
+    window.showS3Tool = createLazyWrapper('tools', 'showS3Tool');
+    window.showOneDriveTool = createLazyWrapper('tools', 'showOneDriveTool');
+    window.showGoogleDriveTool = createLazyWrapper('tools', 'showGoogleDriveTool');
+    window.showWebdavModal = createLazyWrapper('tools', 'showWebdavModal');
+    window.showS3Modal = createLazyWrapper('tools', 'showS3Modal');
+    window.showOneDriveModal = createLazyWrapper('tools', 'showOneDriveModal');
+    window.showGoogleDriveModal = createLazyWrapper('tools', 'showGoogleDriveModal');
 
     // 二维码功能懒加载
     window.showSecretQRCode = createLazyWrapper('qrcode', 'showSecretQRCode');

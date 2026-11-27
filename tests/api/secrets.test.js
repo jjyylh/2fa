@@ -3,7 +3,7 @@
  * 测试密钥 CRUD 操作、备份恢复功能
  */
 
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   handleGetSecrets,
   handleAddSecret,
@@ -23,7 +23,9 @@ class MockKV {
 
   async get(key, type = 'text') {
     const value = this.store.get(key);
-    if (!value) return null;
+    if (!value) {
+      return null;
+    }
 
     if (type === 'json') {
       return JSON.parse(value);
@@ -78,6 +80,22 @@ function createMockRequest(body = {}, method = 'POST', url = 'https://example.co
       'CF-Connecting-IP': '203.0.113.1'
     }),
     json: async () => body
+  };
+}
+
+async function seedEncryptedSecret(env, overrides = {}) {
+  const response = await handleAddSecret(createMockRequest({
+    name: 'Seed Secret',
+    secret: 'JBSWY3DPEHPK3PXP',
+    ...overrides
+  }), env);
+  const data = await response.json();
+
+  return {
+    response,
+    data,
+    secretId: data.data.secret.id,
+    rawData: await env.SECRETS_KV.get('secrets', 'text')
   };
 }
 
@@ -146,6 +164,19 @@ describe('API Secrets Module', () => {
       expect(response.status).toBe(500);
       expect(data.error).toBeDefined();
       expect(data.error).toContain('获取密钥列表失败');
+    });
+
+    it('已有加密数据但缺少 ENCRYPTION_KEY 时应该返回 500', async () => {
+      const env = createMockEnv();
+      await seedEncryptedSecret(env);
+      delete env.ENCRYPTION_KEY;
+
+      const response = await handleGetSecrets(env);
+      const data = await response.json();
+
+      expect(response.status).toBe(500);
+      expect(data.error).toBe('ConfigurationError');
+      expect(data.message).toContain('ENCRYPTION_KEY');
     });
   });
 
@@ -309,6 +340,23 @@ describe('API Secrets Module', () => {
       expect(data.data.secret.id).toBeDefined();
       expect(data.data.secret.id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
     });
+
+    it('缺少 ENCRYPTION_KEY 时不应覆盖已有加密数据', async () => {
+      const env = createMockEnv();
+      const { rawData } = await seedEncryptedSecret(env);
+      delete env.ENCRYPTION_KEY;
+
+      const response = await handleAddSecret(createMockRequest({
+        name: 'New Secret',
+        secret: 'MFRGGZDFMZTWQ2LK'
+      }), env);
+      const data = await response.json();
+      const rawAfter = await env.SECRETS_KV.get('secrets', 'text');
+
+      expect(response.status).toBe(500);
+      expect(data.error).toBe('ConfigurationError');
+      expect(rawAfter).toBe(rawData);
+    });
   });
 
   describe('handleUpdateSecret', () => {
@@ -416,6 +464,23 @@ describe('API Secrets Module', () => {
       expect(response.status).toBe(200);
       expect(data.success).toBe(true);
     });
+
+    it('缺少 ENCRYPTION_KEY 时更新不应覆盖已有加密数据', async () => {
+      const env = createMockEnv();
+      const { secretId, rawData } = await seedEncryptedSecret(env);
+      delete env.ENCRYPTION_KEY;
+
+      const response = await handleUpdateSecret(createMockRequest({
+        name: 'Updated Secret',
+        secret: 'MFRGGZDFMZTWQ2LK'
+      }, 'PUT', `https://example.com/api/secrets/${secretId}`), env);
+      const data = await response.json();
+      const rawAfter = await env.SECRETS_KV.get('secrets', 'text');
+
+      expect(response.status).toBe(500);
+      expect(data.error).toBe('ConfigurationError');
+      expect(rawAfter).toBe(rawData);
+    });
   });
 
   describe('handleDeleteSecret', () => {
@@ -478,6 +543,23 @@ describe('API Secrets Module', () => {
       expect(secrets.find(s => s.name === 'GitHub')).toBeDefined();
       expect(secrets.find(s => s.name === 'Bitbucket')).toBeDefined();
       expect(secrets.find(s => s.name === 'GitLab')).toBeUndefined();
+    });
+
+    it('缺少 ENCRYPTION_KEY 时删除不应覆盖已有加密数据', async () => {
+      const env = createMockEnv();
+      const { secretId, rawData } = await seedEncryptedSecret(env);
+      delete env.ENCRYPTION_KEY;
+
+      const response = await handleDeleteSecret(
+        createMockRequest({}, 'DELETE', `https://example.com/api/secrets/${secretId}`),
+        env,
+      );
+      const data = await response.json();
+      const rawAfter = await env.SECRETS_KV.get('secrets', 'text');
+
+      expect(response.status).toBe(500);
+      expect(data.error).toBe('ConfigurationError');
+      expect(rawAfter).toBe(rawData);
     });
   });
 
@@ -560,6 +642,24 @@ describe('API Secrets Module', () => {
       expect(data.error).toBeDefined();
       expect(data.error).toContain('请求验证失败');
     });
+
+    it('缺少 ENCRYPTION_KEY 时批量导入不应覆盖已有加密数据', async () => {
+      const env = createMockEnv();
+      const { rawData } = await seedEncryptedSecret(env);
+      delete env.ENCRYPTION_KEY;
+
+      const response = await handleBatchAddSecrets(createMockRequest({
+        secrets: [
+          { name: 'GitLab', secret: 'MFRGGZDFMZTWQ2LK' }
+        ]
+      }), env);
+      const data = await response.json();
+      const rawAfter = await env.SECRETS_KV.get('secrets', 'text');
+
+      expect(response.status).toBe(500);
+      expect(data.error).toBe('ConfigurationError');
+      expect(rawAfter).toBe(rawData);
+    });
   });
 
   describe('handleGenerateOTP', () => {
@@ -609,6 +709,25 @@ describe('API Secrets Module', () => {
         expect(response.status).toBe(200);
       }
     });
+
+    it.each(['1.5', String(Number.MAX_SAFE_INTEGER + 1)])(
+      '应该拒绝不精确的 HOTP counter: %s',
+      async counter => {
+        const secret = 'JBSWY3DPEHPK3PXP';
+        const mockRequest = createMockRequest(
+          {},
+          'GET',
+          `https://example.com/otp/${secret}?type=HOTP&counter=${counter}&format=json`
+        );
+
+        const response = await handleGenerateOTP(secret, mockRequest);
+        const data = await response.json();
+
+        expect(response.status).toBe(400);
+        expect(data.error).toBe('OTP参数验证失败');
+        expect(data.message).toContain('安全整数');
+      }
+    );
 
     it('应该处理无 secret 的请求', async () => {
       const mockRequest = createMockRequest({}, 'GET', 'https://example.com/otp/');
@@ -688,12 +807,11 @@ describe('API Secrets Module', () => {
       expect(secrets[0].secret).toBe('JBSWY3DPEHPK3PXP'); // 解密后的明文
     });
 
-    it('并发添加密钥应该正确处理', async () => {
+    it('依次添加的多个密钥都应保存', async () => {
       const env = createMockEnv();
 
-      // Note: Due to KV race conditions, concurrent adds might not work as expected
-      // In production, this would be mitigated by Cloudflare's eventual consistency
-      // For testing, we run them sequentially to verify each add works
+      // The handlers read, edit and write the whole document, so they are not atomic on
+      // their own; simultaneous changes are covered by tests/storage/secrets-store.test.js.
       await handleAddSecret(createMockRequest({ name: 'GitHub', secret: 'JBSWY3DPEHPK3PXP' }), env);
       await handleAddSecret(createMockRequest({ name: 'GitLab', secret: 'MFRGGZDFMZTWQ2LK' }), env);
       await handleAddSecret(createMockRequest({ name: 'Bitbucket', secret: 'KRSXG5CTMVRXEZLU' }), env);

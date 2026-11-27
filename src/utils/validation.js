@@ -4,6 +4,8 @@
  */
 
 import { createErrorResponse } from './response.js';
+import { LIMITS } from './constants.js';
+import { normalizeGenerationParts } from '../api/secrets/counter-state.js';
 
 // ==================== 验证中间件系统 ====================
 
@@ -144,6 +146,9 @@ export const addSecretSchema = new Schema({
 		message: '服务名称不能为空',
 		transform: (v) => v.trim(),
 		validator: (v) => {
+			if (!v.trim()) {
+				return '服务名称不能为空';
+			}
 			if (v.trim().length > 50) {
 				return `服务名称过长，最多支持50个字符（当前：${v.trim().length}）`;
 			}
@@ -201,13 +206,165 @@ export const addSecretSchema = new Schema({
 		required: false,
 		type: 'number',
 		default: 0,
-		transform: (v) => parseInt(v, 10),
-		validator: (v) => {
-			const num = parseInt(v, 10);
-			return (num >= 0 && Number.isInteger(num)) || 'HOTP计数器必须是非负整数';
-		},
+		validator: (v) => (v >= 0 && Number.isSafeInteger(v)) || 'HOTP计数器必须是非负安全整数',
 	},
 });
+
+/**
+ * HOTP counter advance request validation rules.
+ */
+export const advanceHOTPCounterSchema = new Schema({
+	expectedNamespace: {
+		required: false,
+		type: 'string',
+		default: null,
+		validator: (v) => v.length > 0 || 'expectedNamespace必须是非空字符串',
+	},
+	expectedCounter: {
+		required: true,
+		type: 'number',
+		validator: (v) => (v >= 0 && Number.isSafeInteger(v)) || 'expectedCounter必须是非负安全整数',
+	},
+	expectedSecret: {
+		required: true,
+		type: 'string',
+		transform: (v) => v.toUpperCase().trim(),
+		validator: (v) => validateBase32(v).valid || 'expectedSecret不是有效的Base32密钥',
+	},
+	expectedDigits: {
+		required: true,
+		type: 'number',
+		validator: (v) => [6, 8].includes(v) || 'expectedDigits仅支持6位或8位',
+	},
+	expectedAlgorithm: {
+		required: true,
+		type: 'string',
+		transform: (v) => v.toUpperCase(),
+		validator: (v) => ['SHA1', 'SHA256', 'SHA512'].includes(v.toUpperCase()) || 'expectedAlgorithm仅支持SHA1、SHA256或SHA512',
+	},
+});
+
+const isOmittedField = (value) => value === undefined || value === null;
+
+/**
+ * Read a stored value the way the web UI does. Type and algorithm ignore letter case, and the
+ * algorithm also ignores the hyphen ("SHA-256"). Numbers may be stored as digit strings. A
+ * missing, empty or zero digit count or period means "not set".
+ * @returns {*} the value to use, or undefined when the stored record does not set the field
+ */
+function readStoredSecretField(field, value) {
+	if (isOmittedField(value)) {
+		return undefined;
+	}
+	if ((field === 'type' || field === 'algorithm') && typeof value === 'string') {
+		const upper = value.trim().toUpperCase();
+		return field === 'algorithm' ? upper.replace('-', '') : upper;
+	}
+	if (field === 'digits' || field === 'period' || field === 'counter') {
+		const number = typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value.trim()) : value;
+		return field !== 'counter' && (number === 0 || number === '') ? undefined : number;
+	}
+	return value;
+}
+
+/**
+ * PUT is a partial update: an omitted (or null) optional field keeps the value stored in the
+ * record, and the merged record is then validated as a whole. Omitting a field is therefore the
+ * same as sending its stored value. A field the record does not set gets the add default.
+ *
+ * - account, type, digits and algorithm always keep the stored value.
+ * - period and counter keep it only while the type stays the same, because they belong to one
+ *   type: when the type changes, the add defaults apply (period 30, counter 0).
+ *   - TOTP keeps its period (a period that cannot be kept fails validation) but not the counter,
+ *     which TOTP records do not save.
+ *   - HOTP keeps its counter while the secret, digits and algorithm stay the same (otherwise an omitted
+ *     counter restarts at 0), and its period when that is a safe integer; otherwise the unused
+ *     period falls back to 30.
+ */
+function mergeStoredSecretFields(data, existingSecret) {
+	if (!data || typeof data !== 'object' || Array.isArray(data) || !existingSecret) {
+		return data;
+	}
+
+	const merged = { ...data };
+	const keep = (field, accept = () => true) => {
+		const stored = readStoredSecretField(field, existingSecret[field]);
+		if (isOmittedField(merged[field]) && stored !== undefined && accept(stored)) {
+			merged[field] = stored;
+		}
+	};
+	['account', 'type', 'digits', 'algorithm'].forEach((field) => keep(field));
+
+	const storedType = String(existingSecret.type || 'TOTP').toUpperCase();
+	const requestedType = typeof merged.type === 'string' ? merged.type.toUpperCase() : isOmittedField(merged.type) ? 'TOTP' : null;
+	if (requestedType === storedType && storedType === 'TOTP') {
+		keep('period');
+	}
+	if (requestedType === storedType && storedType === 'HOTP') {
+		// 省略的计数器只在生成参数（密钥、位数、算法）不变时沿用；换了参数就是新的计数序列，从 0 开始
+		const sameGeneration = JSON.stringify(normalizeGenerationParts(merged)) === JSON.stringify(normalizeGenerationParts(existingSecret));
+		if (sameGeneration) {
+			keep('counter');
+		} else if (isOmittedField(merged.counter)) {
+			merged.counter = 0;
+		}
+		keep('period', Number.isSafeInteger);
+	}
+
+	return merged;
+}
+
+class EditSecretSchema extends Schema {
+	constructor(definition, existingSecret) {
+		super(definition);
+		this.existingSecret = existingSecret;
+	}
+
+	validate(data) {
+		return super.validate(mergeStoredSecretFields(data, this.existingSecret));
+	}
+}
+
+/**
+ * 编辑已有密钥时的验证规则：与添加相同，只有两处不同。
+ *
+ * 1. 部分更新：省略（或为 null）的可选字段沿用记录当前保存的值，合并后的整条记录再按下面的规则校验，
+ *    见 mergeStoredSecretFields()。
+ * 2. 周期例外：从备份恢复的记录可能保存着 30、60、120 以外的周期；类型不变且原样提交（或省略）该周期时，
+ *    视为保留原值，以便修改其他字段：
+ *    - TOTP：现存周期须为正安全整数（周期参与生成验证码）；
+ *    - HOTP：现存周期为任意安全整数即可（HOTP 不使用周期，旧备份可能存为 0）。
+ *    其他周期值（包括把标准周期改成非标准值、同时切换类型）照常校验。
+ *
+ * @param {Object} existingSecret - 当前存储的记录
+ * @returns {Schema}
+ */
+export function createEditSecretSchema(existingSecret) {
+	const periodRules = addSecretSchema.definition.period;
+	const storedPeriod = existingSecret?.period;
+	const storedType = String(existingSecret?.type || 'TOTP').toUpperCase();
+	const storedPeriodIsKeepable =
+		Number.isSafeInteger(storedPeriod) && (storedType === 'HOTP' || (storedType === 'TOTP' && storedPeriod > 0));
+
+	return new EditSecretSchema(
+		{
+			...addSecretSchema.definition,
+			period: {
+				...periodRules,
+				validator: (value, data) => {
+					const result = periodRules.validator(value, data);
+					if (result === true) {
+						return true;
+					}
+					const requestedType = String(data?.type ?? 'TOTP').toUpperCase();
+					const keepsStoredPeriod = storedPeriodIsKeepable && requestedType === storedType && value === storedPeriod;
+					return keepsStoredPeriod || result;
+				},
+			},
+		},
+		existingSecret,
+	);
+}
 
 /**
  * 更新密钥的验证规则（与添加相同，但需要ID）
@@ -236,11 +393,26 @@ export const batchImportSchema = new Schema({
 			if (v.length === 0) {
 				return '密钥数组不能为空';
 			}
-			if (v.length > 100) {
-				return `批量导入数量过多（${v.length}个），单次最多支持100个`;
+			if (v.length > LIMITS.BULK_IMPORT_CHUNK_SIZE) {
+				return `批量导入数量过多（${v.length}个），单次最多支持${LIMITS.BULK_IMPORT_CHUNK_SIZE}个`;
 			}
 			return true;
 		},
+	},
+	immediateBackup: {
+		required: false,
+		type: 'boolean',
+		default: true,
+	},
+	chunkIndex: {
+		required: false,
+		type: 'number',
+		validator: (v) => (Number.isInteger(v) && v >= 1) || 'chunkIndex 必须是大于等于 1 的整数',
+	},
+	chunkCount: {
+		required: false,
+		type: 'number',
+		validator: (v) => (Number.isInteger(v) && v >= 1) || 'chunkCount 必须是大于等于 1 的整数',
 	},
 });
 
@@ -253,8 +425,8 @@ export const restoreBackupSchema = new Schema({
 		type: 'string',
 		message: '备份键不能为空',
 		validator: (v) => {
-			if (!v.startsWith('backup_') || !v.endsWith('.json')) {
-				return '备份文件名格式不正确，应为 backup_YYYY-MM-DD_HH-MM-SS.json';
+			if (!/^backup_\d{4}-\d{2}-\d{2}(?:_[\w-]+)?\.(?:json|txt|csv|html)$/.test(v)) {
+				return '备份文件名格式不正确，应为 backup_YYYY-MM-DD_HH-MM-SS-mmm-xxxx.(json|txt|csv|html)';
 			}
 			return true;
 		},
@@ -264,6 +436,157 @@ export const restoreBackupSchema = new Schema({
 		type: 'boolean',
 		default: false,
 	},
+});
+
+/**
+ * WebDAV 配置验证规则
+ */
+export const webdavConfigSchema = new Schema({
+	id: { required: false, type: 'string' },
+	name: {
+		required: true,
+		type: 'string',
+		message: '目标名称不能为空',
+		transform: (v) => v.trim(),
+		validator: (v) => {
+			if (v.trim().length > 30) {
+				return `目标名称过长，最多支持30个字符（当前：${v.trim().length}）`;
+			}
+			return true;
+		},
+	},
+	url: {
+		required: true,
+		type: 'string',
+		message: 'WebDAV URL 不能为空',
+		validator: (v) => {
+			try {
+				const u = new URL(v);
+				return u.protocol === 'https:' || 'URL 必须使用 HTTPS';
+			} catch {
+				return 'URL 格式无效';
+			}
+		},
+		transform: (v) => v.replace(/\/+$/, ''),
+	},
+	username: { required: true, type: 'string', message: '用户名不能为空' },
+	password: { required: false, type: 'string', default: '' },
+	path: {
+		required: false,
+		type: 'string',
+		default: '/',
+		transform: (v) => {
+			const p = v.trim().replace(/\/+/g, '/').replace(/\/+$/, '');
+			return p.startsWith('/') ? p || '/' : '/' + p;
+		},
+	},
+});
+
+/**
+ * S3 配置验证规则
+ */
+export const s3ConfigSchema = new Schema({
+	id: { required: false, type: 'string' },
+	name: {
+		required: true,
+		type: 'string',
+		message: '目标名称不能为空',
+		transform: (v) => v.trim(),
+		validator: (v) => {
+			if (v.trim().length > 30) {
+				return `目标名称过长，最多支持30个字符（当前：${v.trim().length}）`;
+			}
+			return true;
+		},
+	},
+	endpoint: {
+		required: true,
+		type: 'string',
+		message: 'Endpoint 不能为空',
+		validator: (v) => {
+			try {
+				const u = new URL(v);
+				return u.protocol === 'https:' || 'URL 必须使用 HTTPS';
+			} catch {
+				return 'URL 格式无效';
+			}
+		},
+		transform: (v) => v.replace(/\/+$/, ''),
+	},
+	bucket: { required: true, type: 'string', message: 'Bucket 不能为空' },
+	region: { required: false, type: 'string', default: 'auto' },
+	accessKeyId: { required: true, type: 'string', message: 'Access Key ID 不能为空' },
+	secretAccessKey: { required: false, type: 'string', default: '' },
+	prefix: {
+		required: false,
+		type: 'string',
+		default: '',
+		transform: (v) => {
+			if (!v || !v.trim()) {
+				return '';
+			}
+			const p = v.trim().replace(/\/+/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
+			return p ? p + '/' : '';
+		},
+	},
+});
+
+/**
+ * OAuth 网盘配置验证规则
+ */
+export const cloudDriveConfigSchema = new Schema({
+	id: { required: false, type: 'string' },
+	name: {
+		required: true,
+		type: 'string',
+		message: '目标名称不能为空',
+		transform: (v) => v.trim(),
+		validator: (v) => {
+			if (v.trim().length > 30) {
+				return `目标名称过长，最多支持30个字符（当前：${v.trim().length}）`;
+			}
+			return true;
+		},
+	},
+	folderPath: {
+		required: false,
+		type: 'string',
+		default: '/2FA-Backups',
+		transform: (v) => {
+			const normalized = (v || '/2FA-Backups').trim().replace(/\/+/g, '/').replace(/\/+$/, '');
+			return normalized.startsWith('/') ? normalized || '/' : '/' + normalized;
+		},
+		validator: (v) => {
+			const normalized = (v || '/2FA-Backups').trim().replace(/\/+/g, '/').replace(/\/+$/, '');
+			const finalPath = normalized.startsWith('/') ? normalized || '/' : '/' + normalized;
+
+			if (finalPath.length > 200) {
+				return '备份目录过长，最多支持 200 个字符';
+			}
+
+			const segments = finalPath.split('/').filter(Boolean);
+			if (segments.some((segment) => segment === '.' || segment === '..')) {
+				return '备份目录不能包含 "." 或 ".."';
+			}
+
+			return true;
+		},
+	},
+});
+
+/**
+ * 仅包含目标 ID 的验证规则
+ */
+export const destinationIdSchema = new Schema({
+	id: { required: true, type: 'string', message: '目标 ID 不能为空' },
+});
+
+/**
+ * 目标启用/禁用切换验证规则
+ */
+export const toggleDestinationSchema = new Schema({
+	id: { required: true, type: 'string', message: '目标 ID 不能为空' },
+	enabled: { required: true, type: 'boolean', message: '启用状态不能为空' },
 });
 
 // ==================== 原有验证函数 ====================
@@ -404,10 +727,10 @@ export function validateOTPParams({ type = 'TOTP', digits = 6, period = 30, algo
 	}
 
 	// 验证HOTP计数器
-	if (normalizedType === 'HOTP' && (counter < 0 || !Number.isInteger(counter))) {
+	if (normalizedType === 'HOTP' && (counter < 0 || !Number.isSafeInteger(counter))) {
 		return {
 			valid: false,
-			error: `HOTP计数器值"${counter}"无效，必须是大于或等于0的整数（如：0, 1, 2...）`,
+			error: `HOTP计数器值"${counter}"无效，必须是大于或等于0的安全整数（如：0, 1, 2...）`,
 		};
 	}
 
@@ -446,11 +769,6 @@ export function createSecretObject(
 		counter: normalizedType === 'HOTP' ? parseInt(counter) : undefined,
 	};
 
-	// 如果是新建密钥，添加创建时间
-	if (!existingId) {
-		secretObject.createdAt = new Date().toISOString();
-	}
-
 	return secretObject;
 }
 
@@ -464,20 +782,20 @@ export function sortSecretsByName(secrets) {
 }
 
 /**
- * 检查密钥是否重复
+ * 查找重复的密钥记录
  * 只有当服务名+账户名+密钥都相同时才视为重复
  * @param {Array} secrets - 密钥数组
  * @param {string} name - 服务名称
  * @param {string} account - 账户名称
  * @param {string} secret - 密钥
  * @param {number} excludeIndex - 要排除的索引（用于更新时排除自己）
- * @returns {boolean} 是否存在重复
+ * @returns {Object|undefined} 重复的现有记录；没有时为 undefined
  */
-export function checkDuplicateSecret(secrets, name, account, secret = '', excludeIndex = -1) {
+export function findDuplicateSecret(secrets, name, account, secret = '', excludeIndex = -1) {
 	// 规范化密钥用于比较（移除空格，转大写）
 	const normalizedSecret = secret.replace(/\s+/g, '').toUpperCase();
 
-	return secrets.some((s, index) => {
+	return secrets.find((s, index) => {
 		if (index === excludeIndex) {
 			return false;
 		}
@@ -485,4 +803,32 @@ export function checkDuplicateSecret(secrets, name, account, secret = '', exclud
 		// 只有名称、账户、密钥都相同时才视为重复
 		return s.name === name && s.account === account && existingSecret === normalizedSecret;
 	});
+}
+
+/**
+ * 检查密钥是否重复，规则见 findDuplicateSecret()
+ * @returns {boolean} 是否存在重复
+ */
+export function checkDuplicateSecret(secrets, name, account, secret = '', excludeIndex = -1) {
+	return findDuplicateSecret(secrets, name, account, secret, excludeIndex) !== undefined;
+}
+
+/**
+ * Whether a stored record generates the same codes as a validated add request: type, digits
+ * and algorithm match, and for TOTP also the period. The HOTP counter is not compared.
+ * Stored values are read like the web UI reads them: a missing, empty or zero value means the
+ * default, and an unusable value (e.g. digits "abc") never matches.
+ * @param {Object} existing - stored record
+ * @param {Object} requested - request data validated by addSecretSchema
+ * @returns {boolean}
+ */
+export function hasSameOtpParameters(existing, requested) {
+	const type = String(existing?.type || 'TOTP').toUpperCase();
+	const digits = Number(existing?.digits || 6);
+	const algorithm = String(existing?.algorithm || 'SHA1')
+		.toUpperCase()
+		.replace('-', '');
+	const sameParameters = type === requested.type && digits === requested.digits && algorithm === requested.algorithm;
+
+	return sameParameters && (type !== 'TOTP' || Number(existing?.period || 30) === requested.period);
 }
